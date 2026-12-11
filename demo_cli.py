@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 from channels import UdpDiscoveryChannel
+from netutil import local_ip, subnet_broadcast
 from chat import Chat
 from join_sync import JoinSync
 from membership import Membership, new_peer_id
@@ -35,9 +36,23 @@ def main():
     ap.add_argument("--mode", choices=["localhost", "broadcast"], default="localhost")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--known", nargs="*", default=[], help="extra IPs to send heartbeats to")
+    ap.add_argument("--lan", action="store_true",
+                    help="cross-device shortcut: same as --mode broadcast --host 0.0.0.0")
+    ap.add_argument("--bcast", nargs="*", default=None,
+                    help="broadcast address(es) to use instead of the guessed a.b.c.255")
     ap.add_argument("--data-dir", default="./peer_runtime")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+
+    if args.lan:
+        args.mode, args.host = "broadcast", "0.0.0.0"
+    if args.mode == "broadcast" and args.host == "127.0.0.1":
+        print("note: broadcast mode needs --host 0.0.0.0 (127.0.0.1 is unreachable from other devices); using 0.0.0.0")
+        args.host = "0.0.0.0"
+    my_ip = local_ip()
+    extra_bcast = []
+    if args.mode == "broadcast":
+        extra_bcast = args.bcast if args.bcast is not None else ([subnet_broadcast(my_ip)] if my_ip else [])
 
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
@@ -48,7 +63,7 @@ def main():
     rudp_sock = RUDPSocket(port=args.port, host=args.host, peer_id=my_id)
     transport = RUDPTransport(rudp_sock)   # non-blocking sends + separate streams for chat / chunks
     router = Router(my_id, transport)
-    channel = UdpDiscoveryChannel(mode=args.mode, known_hosts=args.known)
+    channel = UdpDiscoveryChannel(mode=args.mode, known_hosts=args.known, extra_broadcast=extra_bcast)
     membership = Membership(my_id, args.name, args.port, channel)
     chat = Chat(my_id, router, membership)
 
@@ -73,6 +88,9 @@ def main():
 
     membership.start()
     chat.start()
+    if args.mode == "broadcast":
+        print(f"LAN IP of this device: {my_ip}   (other devices can use: --known {my_ip})", flush=True)
+        print(f"heartbeats go to: {channel._targets}", flush=True)
     print(
         f"I am {args.name} (id {my_id}) on RUDP {args.host}:{args.port}. "
         "Commands: /peers, /stats, /sync, /share <path>, /files, /get <id>, /quit",
