@@ -107,10 +107,11 @@ class LossyLink:
 
 # ----------------------------------------------------------- per-stream state
 class _Pkt:
-    __slots__ = ("data", "sent", "deadline", "retx", "skips")
+    __slots__ = ("data", "sent", "deadline", "retx", "skips", "flags")
 
-    def __init__(self, data, now, rto):
+    def __init__(self, data, now, rto, flags=0):
         self.data, self.sent, self.deadline, self.retx, self.skips = data, now, now + rto, 0, 0
+        self.flags = flags
 
 
 class _Chan:
@@ -125,11 +126,14 @@ class _Chan:
         self.peer_wnd = WINDOW
         self.srtt = self.rttvar = None
         self.rto = RTO_INIT
+        self.need_syn = True                   # first packet of a (re)started session carries SYN
+        self.resync = False                    # peer told us "I have no session for you"
         # receiver side
         self.rlock = threading.Lock()
         self.rcv_base = 0                      # next in-order seq expected
         self.rbuf = {}                         # out-of-order packets
         self.sbuf = bytearray()                # in-order bytes awaiting framing
+        self.rsid = None                       # sender id of the session we are receiving
 
 
 # --------------------------------------------------------------- the socket
@@ -193,6 +197,25 @@ class RUDPSocket:
     def _on_data(self, addr, h, payload):
         ch = self._chan(addr, h.stream)
         with ch.rlock:
+            # --- session handling -------------------------------------------------------------
+            # A SYN (or seq 0 from a sender we have not seen) starts/restarts the receive side:
+            #   * new sender id   -> the peer restarted: forget everything from the old session
+            #   * same sender, seq >= rcv_base -> the sender abandoned lost data and re-synced
+            #   * same sender, seq <  rcv_base -> duplicate of an old SYN: ignore the reset
+            new_peer = h.sender != ch.rsid
+            starts = bool(h.flags & F_SYN) or (h.seq == 0 and new_peer)
+            if starts and (new_peer or h.seq >= ch.rcv_base):
+                if new_peer:
+                    ch.rbuf.clear()
+                else:
+                    for s in [s for s in ch.rbuf if s < h.seq]:
+                        del ch.rbuf[s]
+                ch.rcv_base, ch.rsid = h.seq, h.sender
+                ch.sbuf.clear()                        # half-received message of the old session
+            elif new_peer:
+                if ch.rsid is None:                    # we know nothing about this sender (we restarted?)
+                    self._out(pack(T_ACK, F_ACK | F_SYN, h.stream, 0, 0, WINDOW, self.peer_id), addr)
+                return                                 # else: wait for its SYN (it is being retransmitted)
             if h.seq < ch.rcv_base:
                 self.stats["dup_rx"] += 1     # already delivered: just re-ACK
             elif h.seq < ch.rcv_base + WINDOW:
@@ -224,6 +247,10 @@ class RUDPSocket:
     def _on_ack(self, addr, h, payload):
         ch = self._chan(addr, h.stream)
         with ch.cv:
+            if h.flags & F_SYN:                        # peer has no session for us (it restarted)
+                ch.resync = True
+                ch.cv.notify_all()
+                return
             ch.peer_wnd = h.wnd
             if len(payload) >= 4:                     # echoed seq -> selective ACK
                 echo = struct.unpack("!I", payload[:4])[0]
@@ -255,10 +282,29 @@ class RUDPSocket:
         chunks = [framed[i:i + MSS] for i in range(0, len(framed), MSS)]
         end = time.monotonic() + timeout
         with ch.send_lock, ch.cv:
+            try:
+                self._send_locked(ch, addr, stream, chunks, end)
+            except (ConnectionError, TimeoutError):
+                # Abandon this send COMPLETELY. Without this the exhausted packet stays in `unacked`
+                # and every later send on this channel fails at once, even when the peer is back.
+                ch.unacked.clear()
+                ch.need_syn = True                     # next send re-opens the session with a SYN
+                ch.resync = False
+                ch.peer_wnd = WINDOW
+                ch.rto = RTO_INIT
+                raise
+
+    def _send_locked(self, ch, addr, stream, chunks, end):
             last_seq = ch.next_seq + len(chunks)       # exclusive
             idx = 0
             while True:
                 now = time.monotonic()
+                if ch.resync:                          # receiver lost our session: send this message again
+                    ch.resync = False
+                    ch.unacked.clear()
+                    ch.need_syn = True
+                    idx = 0
+                    last_seq = ch.next_seq + len(chunks)
                 base = min(ch.unacked) if ch.unacked else ch.next_seq
                 if base >= last_seq:
                     return
@@ -267,21 +313,24 @@ class RUDPSocket:
                 # 1) fill the window
                 win = max(1, min(WINDOW, ch.peer_wnd))
                 while idx < len(chunks) and ch.next_seq - base < win:
-                    pkt = pack(T_DATA, 0, stream, ch.next_seq, 0, WINDOW,
+                    flags = F_SYN if ch.need_syn else 0
+                    ch.need_syn = False
+                    pkt = pack(T_DATA, flags, stream, ch.next_seq, 0, WINDOW,
                                self.peer_id, chunks[idx])
-                    ch.unacked[ch.next_seq] = _Pkt(pkt, now, ch.rto)
+                    ch.unacked[ch.next_seq] = _Pkt(pkt, now, ch.rto, flags)
                     self._out(pkt, addr)
                     ch.next_seq += 1
                     idx += 1
                 # 2) retransmit expired packets (selective repeat)
                 for seq, p in list(ch.unacked.items()):
-                    if now >= p.deadline or p.skips >= 3:
+                    if now >= p.deadline or (p.skips >= 3 and now - p.sent >= max(0.002, ch.srtt or 0)):   # fast retransmit at most once per RTT
                         if p.retx >= self.max_retx:
                             raise ConnectionError(f"peer {addr} not responding (seq {seq})")
                         p.retx += 1
                         p.skips = 0
+                        p.sent = now
                         self.stats["retx"] += 1
-                        flagged = pack(T_DATA, F_RETX, stream, seq, 0, WINDOW,
+                        flagged = pack(T_DATA, p.flags | F_RETX, stream, seq, 0, WINDOW,
                                        self.peer_id, p.data[HDR_LEN:])
                         p.data = flagged
                         self._out(flagged, addr)
