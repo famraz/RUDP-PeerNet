@@ -1,0 +1,8 @@
+# Python cache
+__pycache__/
+*.pyc
+# Runtime-generated peer data
+live_data/
+# Runtime peer folders and test files
+peer_runtime/
+*.bin
