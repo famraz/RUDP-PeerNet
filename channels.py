@@ -27,11 +27,12 @@ log = logging.getLogger("channels")
 class UdpDiscoveryChannel:
     def __init__(self, mode="localhost", port=config.DISCOVERY_PORT,
                  span=config.DISCOVERY_PORT_SPAN,
-                 broadcast_addr=config.BROADCAST_ADDR, known_hosts=()):
+                 broadcast_addr=config.BROADCAST_ADDR, known_hosts=(), extra_broadcast=()):
         assert mode in ("localhost", "broadcast")
         self.mode, self.port, self.span = mode, port, span
         self.broadcast_addr = broadcast_addr
         self.known_hosts = list(known_hosts)
+        self.extra_broadcast = list(extra_broadcast)   # e.g. 192.168.43.255
         self._cb = None
         self._sock = None
         self._targets = []
@@ -53,8 +54,11 @@ class UdpDiscoveryChannel:
                     pass
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             s.bind(("", self.port))
-            self._targets = [(self.broadcast_addr, self.port)]
-            self._targets += [(h, self.port) for h in self.known_hosts]
+            hosts = [self.broadcast_addr] + self.extra_broadcast + self.known_hosts
+            self._targets = []
+            for h in hosts:                      # no duplicates, order kept
+                if (h, self.port) not in self._targets:
+                    self._targets.append((h, self.port))
         else:
             for p in range(self.port, self.port + self.span):
                 try:

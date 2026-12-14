@@ -324,7 +324,7 @@ class RouterStorageService:
         chunk_timeout: float = 6.0,
         max_retries: int = 3,
         serve_catalog: bool = True,
-        store_ack_timeout: float = 60.0,
+        store_ack_timeout: float = 10.0,
     ) -> None:
         self.peer_id = peer_id
         self.router = router
@@ -345,6 +345,31 @@ class RouterStorageService:
         self._serve_catalog = serve_catalog
 
         self._register_handlers()
+        if membership is not None and hasattr(membership, "on_join"):
+            membership.on_join(self._send_catalog_to_peer)   # a peer that comes back after a drop learns the files
+
+    def _send_catalog_to_peer(self, pid: Any) -> None:
+        addr = self._peer_addr(pid)
+        if addr is None:
+            return
+        items = list(self.catalog.export_entries().items())
+        for i, (fid, entry) in enumerate(items):
+            self.router.send(addr, MsgType.CATALOG_REPLY, {"total": len(items), "index": i, "file": fid, "entry": entry})
+
+    def _announce(self, manifest: Dict[str, Any], locations: Dict[int, List[Any]], addrs: Iterable[Any]) -> None:
+        self.catalog.register_manifest(manifest, locations=locations)
+        hashes = manifest["chunk_hashes"]
+        wire_entry = {
+            "manifest": manifest,
+            "size": manifest.get("size", manifest.get("file_size", 0)),
+            "chunk_size": manifest.get("chunk_size", DEFAULT_CHUNK_SIZE),
+            "num_chunks": manifest["num_chunks"],
+            "hashes": list(hashes),
+            "locations": {str(k): list(v) for k, v in locations.items()},
+        }
+        for a in addrs:
+            self.router.send(a, MsgType.CATALOG_REPLY,
+                             {"total": 1, "index": 0, "file": manifest["file_id"], "entry": wire_entry})
 
     def _register_handlers(self) -> None:
         self.router.register(MsgType.STORE_CHUNK, self._on_store_chunk)
@@ -567,11 +592,22 @@ class RouterStorageService:
                 waiting.append((chunk_idx, holder_id, ev))
                 self.router.send(addr, MsgType.STORE_CHUNK, payload, blob=chunk_bytes)
 
-        # Sends are queued (non-blocking), so wait for each holder's STORE_OK.
+        # Announce the file NOW (the sharer holds every chunk) so peers see it in /files at once;
+        # the confirmed holder list is announced again below.
+        self.store.save_manifest(manifest)
+        self._announce(manifest, {i: [self.peer_id] for i in range(num_chunks)}, peers_now.values())
+
+        # Wait for STORE_OK - but never longer than store_ack_timeout, and not for a holder that has left.
         deadline = time.monotonic() + self.store_ack_timeout
         unconfirmed: List[Tuple[int, Any]] = []
         for chunk_idx, holder_id, ev in waiting:
-            if ev.wait(timeout=max(0.0, deadline - time.monotonic())):
+            got = False
+            while not got and time.monotonic() < deadline:
+                got = ev.wait(timeout=0.25)
+                alive = self.membership.get_peers() if self.membership else {}
+                if not got and self.membership and holder_id not in alive:
+                    break
+            if got:
                 confirmed[chunk_idx].append(holder_id)
             else:
                 unconfirmed.append((chunk_idx, holder_id))
@@ -580,24 +616,8 @@ class RouterStorageService:
 
         for chunk_idx in range(num_chunks):
             locations[chunk_idx] = confirmed[chunk_idx] or [self.peer_id]
-
-        self.catalog.register_manifest(manifest, locations=locations)
-        self.store.save_manifest(manifest)
-
-        wire_entry = {
-            "manifest": manifest,
-            "size": manifest.get("size", manifest.get("file_size", 0)),
-            "chunk_size": chunk_size,
-            "num_chunks": num_chunks,
-            "hashes": list(hashes),
-            "locations": {str(k): list(v) for k, v in locations.items()},
-        }
-        for p_addr in peers_now.values():
-            self.router.send(
-                p_addr,
-                MsgType.CATALOG_REPLY,
-                {"total": 1, "index": 0, "file": file_id, "entry": wire_entry},
-            )
+        now_alive = dict(self.membership.get_peers()).values() if self.membership else peers_now.values()
+        self._announce(manifest, locations, now_alive)
 
         return {"manifest": manifest, "placements": placements, "unconfirmed": unconfirmed}
 
@@ -776,4 +796,4 @@ class RouterStorageService:
                             on_chunk_done(c_idx, src, cur_done, total)
 
         ok, msg = reassemble_file(chunks_by_idx, manifest, out_path)
-        return ok, msg, sources
+        return ok, msg, sources
